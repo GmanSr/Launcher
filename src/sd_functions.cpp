@@ -1,4 +1,5 @@
 #include "sd_functions.h"
+#include "app_registry.h"
 #include "backup_manager.h"
 #include "display.h"
 #include "esp_log.h"
@@ -649,10 +650,56 @@ static bool installFromSdDynamic(
     String appLabel = launcherPartitionNextAppLabel(table, installedAppNameFromPath(path));
     LauncherPartitionEntry appEntry;
 
-    if (!launcherSelectInstallLayout(table, appSize, appLabel, dataPartitions, appEntry, error)) {
-        launcherConsolePrintf("SD install layout failed: %s\n", error.c_str());
-        displayError(error.length() ? error : "No install space");
+    // Single App Edition: plan replacement in RAM before touching flash.
+    const LauncherPartitionTable originalTable = table;
+    std::vector<LauncherPartitionEntry> removedApps;
+    for (const auto &entry : originalTable.entries) {
+        if (!launcherPartitionIsReplaceableApp(entry)) continue;
+        removedApps.push_back(entry);
+        if (!launcherPartitionRemoveEntryByOffset(table, entry.offset)) {
+            displayError("Cannot remove old app allocation");
+            return false;
+        }
+    }
+    const LauncherPartitionTable singleAppBase = table;
+    auto plannedData = dataPartitions;
+    bool layoutOk = launcherPartitionCreateOtaApp(table, appSize, appLabel.c_str(), &appEntry, &error) &&
+                    launcherPrepareInstallDataPartitions(table, plannedData, error) &&
+                    launcherPartitionValidate(table, &error);
+    if (!layoutOk) {
+        table = singleAppBase;
+        plannedData = dataPartitions;
+        layoutOk = launcherPrepareInstallDataPartitions(table, plannedData, error) &&
+                   launcherPartitionCreateOtaApp(table, appSize, appLabel.c_str(), &appEntry, &error) &&
+                   launcherPartitionValidate(table, &error);
+    }
+    if (!layoutOk) {
+        displayError(error.length() ? error : "No single app space");
         return false;
+    }
+    // Never relocate or resize an existing data/system partition automatically.
+    for (const auto &entry : originalTable.entries) {
+        if (launcherPartitionIsReplaceableApp(entry)) continue;
+        const auto *kept = launcherPartitionFindByLabel(table, entry.label);
+        if (!kept || kept->offset != entry.offset || kept->size != entry.size || kept->type != entry.type ||
+            kept->subtype != entry.subtype) {
+            displayError("Existing partition must be preserved");
+            return false;
+        }
+    }
+    dataPartitions = plannedData;
+
+    // Back up registered outgoing app data before any destructive write.
+    const auto registry = launcherLoadAppRegistry();
+    for (const auto &oldApp : removedApps) {
+        for (const auto &meta : registry) {
+            if (meta.label != String(oldApp.label) || meta.appNum.isEmpty()) continue;
+            const auto info = loadInstalledFromConfig(meta.appNum);
+            if (!info.partitions.empty() && !backupAllPartitionsForApp(meta.appNum)) {
+                displayError("App backup failed; install canceled");
+                return false;
+            }
+        }
     }
     if (!launcherPartitionValidate(table, &error)) {
         displayError(error.length() ? error : "Invalid table");
