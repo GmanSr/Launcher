@@ -1,0 +1,45 @@
+name: Cardputer Development Build
+
+on:
+  push:
+    branches:
+      - universal-launcher-dev
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get Launcher source
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install compiler
+        run: pip install platformio requests esptool
+
+      - name: Compile Cardputer
+        run: platformio run -e m5stack-cardputer
+
+      - name: Verify Launcher size
+        run: |
+          size=$(stat -c%s .pio/build/m5stack-cardputer/firmware.bin)
+          echo "Firmware size: $size bytes"
+          echo "Maximum size: 1376256 bytes"
+          test "$size" -le 1376256
+
+      - name: Save compiled firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cardputer-Development-UNTESTED
+          path: .pio/build/m5stack-cardputer/firmware.bin
+          retention-days: 7
+          if-no-files-found: error
