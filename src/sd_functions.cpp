@@ -666,24 +666,39 @@ static bool universalNotice(const char *title, const String &message, uint16_t c
     tft->drawCentreString(title, tftWidth / 2, 8, 1);
     tft->drawLine(8, 37, tftWidth - 8, 37, color);
     tft->setTextColor(WHITE, BLACK);
-    tft->setTextSize(2);
-    const unsigned cols = (tftWidth - 12) / (2 * LW);
-    unsigned pos = 0;
+    auto wrap = [&](unsigned cols) {
+        std::vector<String> lines;
+        unsigned pos = 0;
+        while (pos < message.length()) {
+            unsigned end = std::min<unsigned>(pos + cols, message.length());
+            for (unsigned i = pos; i < end; ++i) {
+                if (message[i] == '\n') { end = i; break; }
+            }
+            if (end < message.length() && message[end] != ' ' && message[end] != '\n') {
+                unsigned split = end;
+                while (split > pos && message[split] != ' ') --split;
+                if (split > pos) end = split;
+            }
+            lines.push_back(message.substring(pos, end));
+            pos = end;
+            while (pos < message.length() && (message[pos] == ' ' || message[pos] == '\n')) ++pos;
+        }
+        return lines;
+    };
+    int scale = 2;
+    int advance = 20;
+    auto lines = wrap((tftWidth - 12) / (scale * LW));
+    if (lines.size() > 3) {
+        scale = 1;
+        advance = 12;
+        lines = wrap((tftWidth - 12) / LW);
+    }
+    tft->setTextSize(scale);
     int y = 45;
-    while (pos < message.length() && y + 2 * LH <= tftHeight - 24) {
-        unsigned end = std::min<unsigned>(pos + cols, message.length());
-        for (unsigned i = pos; i < end; ++i) {
-            if (message[i] == '\n') { end = i; break; }
-        }
-        if (end < message.length() && message[end] != ' ' && message[end] != '\n') {
-            unsigned split = end;
-            while (split > pos && message[split] != ' ') --split;
-            if (split > pos) end = split;
-        }
-        tft->drawCentreString(message.substring(pos, end), tftWidth / 2, y, 1);
-        pos = end;
-        while (pos < message.length() && (message[pos] == ' ' || message[pos] == '\n')) ++pos;
-        y += 2 * LH;
+    for (const auto &line : lines) {
+        if (y + scale * LH > tftHeight - 24) break;
+        tft->drawCentreString(line, tftWidth / 2, y, 1);
+        y += advance;
     }
     tft->setTextSize(2);
     tft->drawCentreString(confirmation?"ENTER yes / ESC no":"ENTER to continue", tftWidth / 2, tftHeight - 19, 1);
@@ -745,7 +760,14 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
     if(!launcherPartitionReadCurrent(original,&error))return universalError(error);
     if(original.flashSize!=0x800000)return universalError("Expected Cardputer 8 MB flash");
     const auto *running=esp_ota_get_running_partition();
-    if(!running || (running->subtype!=0 && running->subtype!=0x20))return universalError("Run from protected Launcher");
+    if(!running || (running->subtype!=0 && running->subtype!=0x20) ||
+       running->address!=0x10000 || running->size!=0x150000)
+        return universalError("Run from protected Launcher");
+    const auto *protectedApp=launcherPartitionFindByLabel(original,running->label);
+    if(!protectedApp || protectedApp->offset!=running->address ||
+       protectedApp->size!=running->size || protectedApp->type!=0 ||
+       protectedApp->subtype!=running->subtype)
+        return universalError("Launcher layout mismatch");
     bool migrating=launcherPartitionFindByLabel(original,"lnvs")==nullptr;
     if(migrating) {
         const auto *old=launcherPartitionFindByLabel(original,"nvs");
@@ -826,6 +848,12 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
     for(const auto &p:plan.allocated)add(p);
     std::sort(target.entries.begin(),target.entries.end(),[](const LauncherPartitionEntry&a,const LauncherPartitionEntry&b){return a.offset<b.offset;});
     if(!launcherPartitionValidate(target,&error))return universalError(error);
+    // Serialize the proposed table before touching flash, including MD5 and bounds checks.
+    {
+        std::unique_ptr<uint8_t[]> encoded(new(std::nothrow) uint8_t[LAUNCHER_PARTITION_TABLE_SIZE]);
+        if(!encoded || !launcherPartitionBuild(target,encoded.get(),LAUNCHER_PARTITION_TABLE_SIZE,&error))
+            return universalError("Cannot encode partition table");
+    }
     // Validate every generated data position, including blank/restore-only data.
     for(const auto &d:data)if(!d.hasEntry || d.entry.size!=d.partitionSize)return universalError("Data plan mismatch");
 #if !SINGLEAPP_ENABLE_WRITES
@@ -836,8 +864,8 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
     else universalNotice("PLAN OK", "Flash unchanged", 0x07e0);
     return false; // do not reboot or report installation complete
 #else
-    if(migrating && !universalConfirm("First switch: full backup; fresh app","Backup & continue"))return false;
-    if(!migrating && !universalConfirm("Save old app and switch?","Switch"))return false;
+    if(migrating && !universalConfirm("First install\nFresh app settings","Backup & install"))return false;
+    if(!migrating && !universalConfirm("Save old settings?","Install selected app"))return false;
     if(migrating) {
         if(!singleAppLegacyFullBackup(original.flashSize))return universalError("Migration backup failed");
     } else {
@@ -854,7 +882,7 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
         for(const auto &d:data) {
             auto it=std::find_if(incoming.partitions.begin(),incoming.partitions.end(),[&](const BackupPartitionInfo&p){return p.label==d.label;});
             if(it==incoming.partitions.end() || it->type!=universalDataType(d.subtype) ||
-               it->size!=d.entry.size || it->sha256.length()!=64 ||
+               it->size!=d.entry.size || it->sha256.length()!=64 || it->lastBackupPath.isEmpty() ||
                singleAppFileHash(it->lastBackupPath)!=it->sha256)
                 return universalError("Backup verification failed");
         }
@@ -964,7 +992,7 @@ void updateFromSD(const String &path) {
         if(!terminated || !appAllocation || !measureSdEspImage(file,appOffset,appSize) || appSize>appAllocation){
             universalError("Invalid primary app image");return;
         }
-        if(secondary && !universalConfirm("Native OTA slots omitted","Primary only"))return;
+        if(secondary && !universalConfirm("Native OTA disabled","Install primary app"))return;
     } else {
         if(!measureSdEspImage(file,0,appSize) || appSize!=file.size()) {universalError("Invalid raw app image");return;}
         if(!universalConfirm("Raw app only: no extra data","Continue"))return;
@@ -1006,7 +1034,7 @@ void updateFromSD(const String &path) {
     for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)
         launcherConsolePrintf("Required filesystem payload missing: %s\n",d.label.c_str());
     if(universalInstall(file,path,appOffset,appSize,appAllocation,data,sidecarPath,sidecarLabel)) {
-        file.close();displayMsg("Complete");releaseHeapObjectsAndReboot();
+        file.close();universalNotice("INSTALLED", "Install verified\nReady to start app", 0x07e0);releaseHeapObjectsAndReboot();
     }
 }
 #else
