@@ -2,6 +2,9 @@
 #include "universal_layout.h"
 #include "universal_backup.h"
 #include "universal_nvs.h"
+#include "universal_sidecar.h"
+#include "powerSave.h"
+#include <mbedtls/sha256.h>
 #include <esp_ota_ops.h>
 #include <esp_flash.h>
 #include <mbedtls/md5.h>
@@ -654,15 +657,59 @@ static const char *universalDataType(uint8_t subtype) {
         default: return nullptr;
     }
 }
-static bool universalConfirm(const String &message, const char *yes) {
+// Cardputer landscape panel: 2x body, 3x heading. Wait for an explicit key.
+static bool universalNotice(const char *title, const String &message, uint16_t color, bool confirmation=false) {
+    wakeUpScreen();
+    tft->fillScreen(BLACK);
+    tft->setTextColor(color, BLACK);
+    tft->setTextSize(3);
+    tft->drawCentreString(title, tftWidth / 2, 8, 1);
+    tft->drawLine(8, 37, tftWidth - 8, 37, color);
+    tft->setTextColor(WHITE, BLACK);
+    tft->setTextSize(2);
+    const unsigned cols = (tftWidth - 12) / (2 * LW);
+    unsigned pos = 0;
+    int y = 45;
+    while (pos < message.length() && y + 2 * LH <= tftHeight - 24) {
+        unsigned end = std::min<unsigned>(pos + cols, message.length());
+        for (unsigned i = pos; i < end; ++i) {
+            if (message[i] == '\n') { end = i; break; }
+        }
+        if (end < message.length() && message[end] != ' ' && message[end] != '\n') {
+            unsigned split = end;
+            while (split > pos && message[split] != ' ') --split;
+            if (split > pos) end = split;
+        }
+        tft->drawCentreString(message.substring(pos, end), tftWidth / 2, y, 1);
+        pos = end;
+        while (pos < message.length() && (message[pos] == ' ' || message[pos] == '\n')) ++pos;
+        y += 2 * LH;
+    }
+    tft->setTextSize(2);
+    tft->drawCentreString(confirmation?"ENTER yes / ESC no":"ENTER to continue", tftWidth / 2, tftHeight - 19, 1);
+    tft->display(false);
+    launcherDelayMs(250);
+    resetGlobals();
     bool accepted=false;
-    std::vector<Option> opts={{yes,[&](){accepted=true;}},{"Cancel",[&](){accepted=false;}}};
-    displayRedStripe(message);
-    return loopOptions(opts)>=0 && accepted;
+    while (true) {
+        if(check(EscPress)) break;
+        if(check(SelPress)) { accepted=true;break; }
+        wakeUpScreen();
+        launcherDelayMs(15);
+    }
+    resetGlobals();
+    tft->setTextSize(_fp);
+    tft->setTextColor(FGCOLOR, BGCOLOR);
+    return accepted;
 }
+
+static bool universalConfirm(const String &message, const char *yes) {
+    return universalNotice("CONFIRM", message+"\n"+yes, 0xffe0, true);
+}
+
 static bool universalError(const String &message) {
     launcherConsolePrintf("Universal installer: %s\n",message.c_str());
-    displayError(message);
+    universalNotice("ERROR", message, 0xf800);
     return false;
 }
 static bool universalCopy(File &file,uint32_t source,uint32_t size,const LauncherPartitionEntry &target) {
@@ -691,7 +738,8 @@ static bool universalCopy(File &file,uint32_t source,uint32_t size,const Launche
 }
 
 static bool universalInstall(File &file,const String &path,uint32_t appOffset,uint32_t appSize,
-                             uint32_t appAllocation,std::vector<LauncherInstallDataPartition> &data) {
+                             uint32_t appAllocation,std::vector<LauncherInstallDataPartition> &data,
+                             const String &sidecarPath, const String &sidecarLabel) {
     LauncherPartitionTable original;
     String error;
     if(!launcherPartitionReadCurrent(original,&error))return universalError(error);
@@ -708,8 +756,22 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
         if(lnvs->type!=1 || lnvs->subtype!=2 || lnvs->offset!=0x9000 || lnvs->size!=0x5000)
             return universalError("Invalid protected NVS layout");
     }
-    String id=singleAppFileHash(file);
-    if(id.length()!=64)return universalError("Cannot hash firmware");
+    const String firmwareHash=singleAppFileHash(file);
+    if(firmwareHash.length()!=64)return universalError("Cannot hash firmware");
+    String id=firmwareHash;
+    String sidecarHash;
+    if (!sidecarPath.isEmpty()) {
+        sidecarHash=singleAppFileHash(sidecarPath);
+        if(sidecarHash.length()!=64)return universalError("Cannot read LittleFS");
+        // Backups belong to the exact firmware + filesystem pair.
+        const String pair=firmwareHash+sidecarHash;
+        unsigned char digest[32];
+        if(mbedtls_sha256(reinterpret_cast<const unsigned char *>(pair.c_str()), pair.length(), digest, 0)!=0)
+            return universalError("Cannot hash package");
+        char hex[65];
+        for(unsigned i=0;i<32;++i)snprintf(hex+i*2,3,"%02x",digest[i]);
+        id=hex;
+    }
     std::vector<singleapp::Part> current;
     std::vector<std::string> owned;
     String outgoingId;
@@ -769,8 +831,9 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
 #if !SINGLEAPP_ENABLE_WRITES
     bool incomplete=false;
     for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)incomplete=true;
-    displayMsg(incomplete?"Plan OK; data image missing":"Plan OK - no install writes");
-    launcherDelayMs(1800);
+    if(incomplete) universalNotice("PLAN OK", "Data image missing\nFlash unchanged", 0xffe0);
+    else if(!sidecarPath.isEmpty()) universalNotice("PLAN OK", "LittleFS found\nFlash unchanged", 0x07e0);
+    else universalNotice("PLAN OK", "Flash unchanged", 0x07e0);
     return false; // do not reboot or report installation complete
 #else
     if(migrating && !universalConfirm("First switch: full backup; fresh app","Backup & continue"))return false;
@@ -799,7 +862,8 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
         for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)
             return universalError("Required data image missing");
     }
-    if(singleAppFileHash(file)!=id)return universalError("Firmware changed during backup");
+    if(singleAppFileHash(file)!=firmwareHash || (!sidecarPath.isEmpty() && singleAppFileHash(sidecarPath)!=sidecarHash))
+        return universalError("Package changed during backup");
     // No target writes until every backup/payload check has passed.
     pauseSdInstallInput();
     auto fail=[&](const String &why){resumeSdInstallInput();return universalError(why);};
@@ -821,6 +885,12 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
             bool ok=saved && saved.size()==d.entry.size && universalCopy(saved,0,d.entry.size,d.entry);
             if(saved)saved.close();
             if(!ok)return fail("Restore failed; recovery required");
+        } else if(!sidecarPath.isEmpty() && d.label==sidecarLabel) {
+            File image=SDM.open(sidecarPath,FILE_READ);
+            bool ok=image && image.size()==d.entry.size && singleAppFileHash(image)==sidecarHash &&
+                universalCopy(image,0,d.entry.size,d.entry);
+            if(image)image.close();
+            if(!ok)return fail("LittleFS write failed; recovery required");
         } else if(!universalCopy(file,d.sourceOffset,d.copySize,d.entry))return fail("Data write failed; recovery required");
         record.partitions.push_back(b);
     }
@@ -905,11 +975,37 @@ void updateFromSD(const String &path) {
         nvs.subtype=2;nvs.label="nvs";nvs.partitionSize=0x5000;
         data.push_back(nvs);
     }
+    // Match the exact official Cardputer factory name and same-directory sidecar.
+    // Only an absent (not truncated) single filesystem partition is eligible.
+    String sidecarPath, sidecarLabel;
+    if(factory) {
+        const std::string name=singleapp::cardputerLittleFsPath(path.c_str());
+        unsigned missing=0;
+        LauncherInstallDataPartition *candidate=nullptr;
+        for(auto &d:data) {
+            if(d.subtype!=2 && d.copySize!=d.partitionSize) {
+                ++missing;
+                if((d.subtype==0x82 || d.subtype==0x83) &&
+                   (d.label=="spiffs" || d.label=="littlefs") && d.sourceOffset>=file.size())
+                    candidate=&d;
+            }
+        }
+        if(missing==1 && candidate && !name.empty() && SDM.exists(name.c_str())) {
+            File image=SDM.open(name.c_str(),FILE_READ);
+            if(!image || image.isDirectory() || image.size()!=candidate->partitionSize)
+                { universalError("Wrong LittleFS size");return; }
+            image.close();
+            sidecarPath=name.c_str();
+            sidecarLabel=candidate->label;
+            candidate->copySize=candidate->partitionSize;
+            launcherConsolePrintf("LittleFS sidecar: %s, %u bytes\n",sidecarPath.c_str(),candidate->copySize);
+        }
+    }
     // Inform first validation users of missing filesystem payload; dry run still
     // computes layout, but enabling writes refuses a fresh incomplete package.
     for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)
         launcherConsolePrintf("Required filesystem payload missing: %s\n",d.label.c_str());
-    if(universalInstall(file,path,appOffset,appSize,appAllocation,data)) {
+    if(universalInstall(file,path,appOffset,appSize,appAllocation,data,sidecarPath,sidecarLabel)) {
         file.close();displayMsg("Complete");releaseHeapObjectsAndReboot();
     }
 }
