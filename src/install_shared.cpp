@@ -22,7 +22,7 @@ String launcherInstallNextAppLabel(
 
 void launcherSaveInstalledAppMetadata(
     const LauncherPartitionTable &table, const LauncherPartitionEntry &appEntry, const String &sourceName,
-    const String &preferredName, const std::vector<String> &fatLabels, const String &spiffsLabel
+    const String &preferredName, const std::vector<String> &fatLabels, const String &spiffsLabel, const String &appId
 ) {
     if (appEntry.offset == 0) {
         lastInstalledApp = launcherInstallAppDisplayName(sourceName, preferredName);
@@ -35,7 +35,7 @@ void launcherSaveInstalledAppMetadata(
     // Installing an app also sets it to boot, so it inherits the live NimBLE bond
     // store the same way a menu launch does -- and a record left by another firmware
     // bootloops it. Hand it a store holding only its own records.
-    launcherBleBondsSwitchTo(installedLabel.c_str());
+    if (!launcherPartitionFindByLabel(table, "lnvs")) launcherBleBondsSwitchTo(installedLabel.c_str());
 
     LauncherAppMetadata metadata;
     metadata.name = launcherInstallAppDisplayName(sourceName, preferredName);
@@ -43,7 +43,7 @@ void launcherSaveInstalledAppMetadata(
     metadata.label = installedLabel;
     metadata.fatLabels = fatLabels;
     metadata.spiffsLabel = spiffsLabel;
-    metadata.appNum = generateAppNum(sourceName);
+    metadata.appNum = appId.isEmpty() ? generateAppNum(sourceName) : appId;
     launcherSaveAppMetadata(metadata);
     lastInstalledApp = metadata.name;
 }

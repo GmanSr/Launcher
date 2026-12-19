@@ -747,6 +747,10 @@ static String resolveDataPartitionSource(JsonObject part, JsonObject sources) {
 }
 
 void installFirmwareFromManifest(const String &fid, const String &version, String installedName) {
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    displayError("Use Hub download to SD");
+    return;
+#endif
     JsonDocument detail(launcherJsonAllocator());
     String serverUrl =
         "https://api.launcherhub.net/firmwares?fid=" + fid + "&version=" + encodeQueryValue(version);
@@ -1278,7 +1282,7 @@ static bool __attribute__((noinline)) downloadSplitFirmware(
 
 void downloadFirmware(
     const String &fid, String file_url, String fileName, String folder, const String &version,
-    bool autoAdvance
+    bool autoAdvance, bool installAfterDownload
 ) {
     displayRedStripe("Preparing..");
     RAM_LOG("downloadFirmware-start");
@@ -1320,8 +1324,9 @@ void downloadFirmware(
                                    !jsonOptString(sources["partitions"]).isEmpty();
             bool hasSeparateData = !jsonOptString(sources["data"]).isEmpty();
             if (!sources.isNull() && (hasBootAndParts || hasSeparateData)) {
-                downloadSplitFirmware(fid, install, filePath, folder, version, autoAdvance);
+                const bool ok = downloadSplitFirmware(fid, install, filePath, folder, version, autoAdvance);
                 wakeUpScreen();
+                if (ok && installAfterDownload) updateFromSD(filePath);
                 return;
             }
         }
@@ -1372,14 +1377,21 @@ retry:
         goto retry;
     }
     ok = ok && !(response.content_length > 0 && sdSize != (size_t)response.content_length);
-    reportDownloadOutcome(ok, filePath, folder, fid, version, autoAdvance, "File successfully downloaded..");
+    const bool completed = reportDownloadOutcome(
+        ok, filePath, folder, fid, version, autoAdvance, "File successfully downloaded.."
+    );
     wakeUpScreen();
+    if (completed && installAfterDownload) updateFromSD(filePath);
 }
 /***************************************************************************************
 ** Function name: installExtFirmware
 ** Description:   installs External Firmware using OTA grabbing file information from url
 ***************************************************************************************/
 bool installExtFirmware(const String &url) {
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    displayError("Save firmware to SD first");
+    return false;
+#endif
     size_t file_size;
     bool nb = 1;
     std::vector<LauncherInstallDataPartition> dataPartitions;

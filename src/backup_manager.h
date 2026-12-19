@@ -5,6 +5,8 @@
 struct BackupPartitionInfo {
     String type;           // "SPIFFS", "FAT", "LittleFS"
     String label;          // "spiffs", "vfs", "assets"
+    String sha256;
+    uint32_t size = 0;
     String lastBackupPath; // "/bkp/a1b2c3d4-Bruce/SPIFFS.spiffs.0.bin" (empty = no backup)
 };
 
@@ -19,9 +21,10 @@ struct BackupInstallInfo {
 String generateAppNum(const String &sdFilepath);
 
 // CRUD for config.conf "Installed" array
+bool backupCatalogReadable();
 bool saveInstalledToConfig(const BackupInstallInfo &info);
 bool updateInstalledAppName(const String &appNum, const String &newName);
-bool updateInstalledBackupPath(const String &appNum, const String &label, const String &backupPath);
+bool updateInstalledBackupPath(const String &appNum, const String &label, const String &backupPath, const String &sha256 = "", uint32_t size = 0);
 bool removeInstalledFromConfig(const String &appNum);
 BackupInstallInfo loadInstalledFromConfig(const String &appNum);
 

@@ -1,4 +1,5 @@
 #include "app_registry.h"
+#include "universal_nvs.h"
 #include "backup_manager.h"
 #include "ble_bonds.h"
 #include "display.h"
@@ -109,7 +110,7 @@ bool saveSpiffsLabelForLabel(const char *label, const String &spiffsLabel) {
 
 String loadAppNumForLabel(const char *label) {
     if (!label || !label[0]) return "";
-    return loadNvsString(dataKeyForLabel("n_", label).c_str(), 8);
+    return loadNvsString(dataKeyForLabel("n_", label).c_str(), 64);
 }
 
 bool saveAppNumForLabel(const char *label, const String &appNum) {
@@ -393,7 +394,7 @@ bool launcherBootAppByLabel(const char *label) {
     // NimBLE build, so one left behind by another app bootloops this one. Hand the
     // app back the records it wrote itself and nothing else. Failing here only costs
     // a re-pairing, so it must not hold up the boot.
-    launcherBleBondsSwitchTo(label);
+    if (!launcherNvsIsolated()) launcherBleBondsSwitchTo(label);
 
     lastInstalledApp = launcherAppDisplayNameForLabel(label);
     saveIntoNVS();
@@ -402,6 +403,9 @@ bool launcherBootAppByLabel(const char *label) {
 }
 
 bool launcherDeleteAppByLabel(const char *label) {
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    if (launcherNvsIsolated()) { displayError("Use SD Install to replace app"); return false; }
+#endif
     if (!label || !label[0]) return reportAppNotFound();
 
     LauncherPartitionTable table;
@@ -596,15 +600,19 @@ void launcherShowAppActions(const char *label) {
         BackupInstallInfo backup = loadInstalledFromConfig(appNum);
         if (!backup.partitions.empty()) {
             appOptions.push_back({"Backup Data", [appNum]() { showAppBackupMenu(appNum); }});
+#ifndef ARDUINO_M5STACK_CARDPUTER
             if (hasRestorableBackup(backup)) {
                 appOptions.push_back({"Restore Last Data", [appNum]() { restoreLastDataForApp(appNum); }});
             }
+#endif
         }
     }
 
+#ifndef ARDUINO_M5STACK_CARDPUTER
     appOptions.push_back({String("Delete ") + appName, [appLabel]() {
                               launcherDeleteAppByLabel(appLabel.c_str());
                           }});
+#endif
     appOptions.push_back({"Cancel", []() {}});
 
     loopOptions(appOptions);

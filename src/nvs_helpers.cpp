@@ -1,4 +1,5 @@
 #include "nvs_helpers.h"
+#include "universal_nvs.h"
 #include "idf/launcher_platform.h"
 #include <cstring>
 #include <memory>
@@ -13,7 +14,7 @@ Handle::~Handle() {
 
 bool Handle::open(const char *ns, bool write) {
     if (handle) nvs_close(handle);
-    esp_err_t err = nvs_open(ns, write ? NVS_READWRITE : NVS_READONLY, &handle);
+    esp_err_t err = nvs_open_from_partition(launcherNvsPartitionName(), ns, write ? NVS_READWRITE : NVS_READONLY, &handle);
     if (err != ESP_OK) {
         handle = 0;
         // A missing namespace on a read is routine (nothing has written it yet), so
@@ -28,7 +29,7 @@ bool Handle::commit() { return handle && nvs_commit(handle) == ESP_OK; }
 std::vector<String> keys(const char *ns, nvs_type_t filter) {
     std::vector<String> found;
     nvs_iterator_t it = nullptr;
-    esp_err_t err = nvs_entry_find("nvs", ns, NVS_TYPE_ANY, &it);
+    esp_err_t err = nvs_entry_find(launcherNvsPartitionName(), ns, NVS_TYPE_ANY, &it);
     while (err == ESP_OK && it != nullptr) {
         nvs_entry_info_t info;
         nvs_entry_info(it, &info);
@@ -41,7 +42,7 @@ std::vector<String> keys(const char *ns, nvs_type_t filter) {
 
 bool exists(const char *ns) {
     nvs_iterator_t it = nullptr;
-    bool found = nvs_entry_find("nvs", ns, NVS_TYPE_ANY, &it) == ESP_OK;
+    bool found = nvs_entry_find(launcherNvsPartitionName(), ns, NVS_TYPE_ANY, &it) == ESP_OK;
     if (it) nvs_release_iterator(it);
     return found;
 }

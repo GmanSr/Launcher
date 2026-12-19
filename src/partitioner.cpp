@@ -624,6 +624,10 @@ bool wipeFlashMemory() {
 }
 
 bool formatNvsPartition() {
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    displayError("NVS format disabled - Single App");
+    return false;
+#endif
     if (!confirmAction("Format NVS partition?")) return false;
     const esp_partition_t *partition =
         esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");

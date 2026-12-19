@@ -1390,9 +1390,17 @@ void loopVersions(const String &_fid) {
             // Definição da matriz "Options"
             options = {
                 {"OTA Install", [=]() {
+#ifdef ARDUINO_M5STACK_CARDPUTER
+                     // Use the same single-application and backup path for Hub and SD.
+                     downloadFirmware(
+                         String(fid), String(file), String(name) + "." + String(version),
+                         dwn_path, String(version), true, true
+                     );
+#else
                      installFirmwareFromManifest(
                          String(fid), String(version), String(name) + " - " + String(version)
                      );
+#endif
                  }}
             };
             if (sdcardMounted) {

@@ -1,6 +1,13 @@
 #include "sd_functions.h"
-#include "app_registry.h"
+#include "universal_layout.h"
+#include "universal_backup.h"
+#include "universal_nvs.h"
+#include <esp_ota_ops.h>
+#include <esp_flash.h>
+#include <mbedtls/md5.h>
+#include <cstring>
 #include "backup_manager.h"
+#include "app_registry.h"
 #include "display.h"
 #include "esp_log.h"
 #include "idf/idf_update.h"
@@ -605,7 +612,7 @@ static bool measureSdEspImage(File &file, uint32_t imageOffset, uint32_t &imageS
         cursor += segmentSize;
     }
 
-    uint32_t end = launcherAlignUp(cursor, 16) + 1;
+    uint32_t end = launcherAlignUp(cursor + 1, 16);
     if (header.hash_appended) end += ESP_IMAGE_HASH_LEN;
     end = launcherAlignUp(end, 16);
     if (end <= imageOffset || end > fileSize) return false;
@@ -631,6 +638,282 @@ static uint32_t effectiveSdAppSize(File &file, uint32_t appOffset, uint32_t fall
     return fallbackSize;
 }
 
+#if defined(ARDUINO_M5STACK_CARDPUTER)
+// First target build is deliberately read-only; no flash writes until reviewed
+// on actual hardware, including bootloader recovery and Arduino NVS isolation.
+#ifndef SINGLEAPP_ENABLE_WRITES
+#define SINGLEAPP_ENABLE_WRITES 0
+#endif
+
+static const char *universalDataType(uint8_t subtype) {
+    switch(subtype) {
+        case 0x02: return "NVS";
+        case 0x81: return "FAT";
+        case 0x82: return "SPIFFS";
+        case 0x83: return "LittleFS";
+        default: return nullptr;
+    }
+}
+static bool universalConfirm(const String &message, const char *yes) {
+    bool accepted=false;
+    std::vector<Option> opts={{yes,[&](){accepted=true;}},{"Cancel",[&](){accepted=false;}}};
+    displayRedStripe(message);
+    return loopOptions(opts)>=0 && accepted;
+}
+static bool universalError(const String &message) {
+    launcherConsolePrintf("Universal installer: %s\n",message.c_str());
+    displayError(message);
+    return false;
+}
+static bool universalCopy(File &file,uint32_t source,uint32_t size,const LauncherPartitionEntry &target) {
+    // Exact placement; no filesystem resizing, superblock edits or stale-cache fallback.
+    if(size>target.size || (size && (!file.seek(source) || source>file.size() || size>file.size()-source))) return false;
+    if(esp_flash_erase_region(nullptr,target.offset,target.size)!=ESP_OK) return false;
+    std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[4096]);
+    if(!buf)return false;
+    for(uint32_t i=0;i<target.size;) {
+        const uint32_t n=std::min<uint32_t>(4096,target.size-i);
+        const uint32_t filled=i<size?std::min(n,size-i):0;
+        memset(buf.get(),0xff,n);
+        if(filled && (file.read(buf.get(),filled)!=filled ||
+           esp_flash_write(nullptr,buf.get(),target.offset+i,n)!=ESP_OK)) return false;
+        i+=n;progressHandler(i,target.size);
+    }
+    if(size && !singleAppCompareFlash(file,source,target.offset,size))return false;
+    // Prove the erased tail is also blank, including a completely blank NVS/data partition.
+    for(uint32_t i=size;i<target.size;) {
+        const uint32_t n=std::min<uint32_t>(4096,target.size-i);
+        if(esp_flash_read(nullptr,buf.get(),target.offset+i,n)!=ESP_OK)return false;
+        for(uint32_t j=0;j<n;++j)if(buf[j]!=0xff)return false;
+        i+=n;
+    }
+    return true;
+}
+
+static bool universalInstall(File &file,const String &path,uint32_t appOffset,uint32_t appSize,
+                             uint32_t appAllocation,std::vector<LauncherInstallDataPartition> &data) {
+    LauncherPartitionTable original;
+    String error;
+    if(!launcherPartitionReadCurrent(original,&error))return universalError(error);
+    if(original.flashSize!=0x800000)return universalError("Expected Cardputer 8 MB flash");
+    const auto *running=esp_ota_get_running_partition();
+    if(!running || (running->subtype!=0 && running->subtype!=0x20))return universalError("Run from protected Launcher");
+    bool migrating=launcherPartitionFindByLabel(original,"lnvs")==nullptr;
+    if(migrating) {
+        const auto *old=launcherPartitionFindByLabel(original,"nvs");
+        if(!old || old->type!=1 || old->subtype!=2 || old->offset!=0x9000 || old->size!=0x5000)
+            return universalError("Unsupported legacy NVS layout");
+    } else {
+        const auto *lnvs=launcherPartitionFindByLabel(original,"lnvs");
+        if(lnvs->type!=1 || lnvs->subtype!=2 || lnvs->offset!=0x9000 || lnvs->size!=0x5000)
+            return universalError("Invalid protected NVS layout");
+    }
+    String id=singleAppFileHash(file);
+    if(id.length()!=64)return universalError("Cannot hash firmware");
+    std::vector<singleapp::Part> current;
+    std::vector<std::string> owned;
+    String outgoingId;
+    if(!migrating) {
+        const auto registry=launcherLoadAppRegistry();
+        unsigned otaCount=0;
+        for(const auto &p:original.entries) {
+            if(!launcherPartitionIsReplaceableApp(p))continue;
+            ++otaCount;
+            for(const auto &m:registry)if(m.label==p.label)outgoingId=m.appNum;
+        }
+        if(otaCount!=1 || outgoingId.length()!=64)return universalError("Unknown active app ownership");
+        const auto old=loadInstalledFromConfig(outgoingId);
+        if(old.appNum!=outgoingId || old.partitions.empty())return universalError("Missing app backup catalog");
+        for(const auto &p:old.partitions) {
+            const auto *entry=launcherPartitionFindByLabel(original,p.label.c_str());
+            if(!entry || entry->type!=1 || !universalDataType(entry->subtype) ||
+               p.type!=universalDataType(entry->subtype) || p.size!=entry->size)
+                return universalError("App data ownership mismatch");
+            owned.emplace_back(p.label.c_str());
+        }
+        if(std::find(owned.begin(),owned.end(),"nvs")==owned.end())return universalError("App NVS not registered");
+    }
+    for(const auto &p:original.entries) {
+        std::string label=p.label;
+        if(migrating && label=="nvs")label="lnvs"; // same address, bytes remain untouched
+        else if(migrating && p.type==1 && p.subtype>=0x81 && p.subtype<=0x83)owned.push_back(label);
+        current.push_back({label,p.type,p.subtype,p.offset,p.size,p.flags});
+    }
+    if(std::none_of(data.begin(),data.end(),[](const LauncherInstallDataPartition &p){return p.label=="nvs";}))
+        return universalError("No application NVS request");
+    std::vector<singleapp::Request> requests={{"runapp",0,0x10,appAllocation,appSize,0}};
+    for(const auto &p:data)requests.push_back({p.label.c_str(),1,p.subtype,p.partitionSize,p.copySize,0});
+    singleapp::Plan plan;
+    std::string reason;
+    if(!singleapp::buildPlan(original.flashSize,current,owned,requests,plan,reason))
+        return universalError(String(reason.c_str()));
+    LauncherPartitionTable target=original;
+    target.entries.clear();
+    LauncherPartitionEntry app;
+    auto add=[&](const singleapp::Part &p) {
+        LauncherPartitionEntry e;
+        e.type=p.type;e.subtype=p.subtype;e.offset=p.offset;e.size=p.size;e.flags=p.flags;
+        strncpy(e.label,p.label.c_str(),sizeof(e.label)-1);
+        target.entries.push_back(e);
+        if(p.type==0 && p.subtype==0x10)app=e;
+        for(auto &d:data)if(d.label==e.label){d.entry=e;d.hasEntry=true;}
+        launcherConsolePrintf("%s  0x%06x  0x%06x\n",e.label,e.offset,e.size);
+    };
+    launcherConsolePrintf("Universal plan: %s, unused %u bytes\n",id.c_str(),plan.unused);
+    for(const auto &p:plan.retained)add(p);
+    for(const auto &p:plan.allocated)add(p);
+    std::sort(target.entries.begin(),target.entries.end(),[](const LauncherPartitionEntry&a,const LauncherPartitionEntry&b){return a.offset<b.offset;});
+    if(!launcherPartitionValidate(target,&error))return universalError(error);
+    // Validate every generated data position, including blank/restore-only data.
+    for(const auto &d:data)if(!d.hasEntry || d.entry.size!=d.partitionSize)return universalError("Data plan mismatch");
+#if !SINGLEAPP_ENABLE_WRITES
+    bool incomplete=false;
+    for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)incomplete=true;
+    displayMsg(incomplete?"Plan OK; data image missing":"Plan OK - no install writes");
+    launcherDelayMs(1800);
+    return false; // do not reboot or report installation complete
+#else
+    if(migrating && !universalConfirm("First switch: full backup; fresh app","Backup & continue"))return false;
+    if(!migrating && !universalConfirm("Save old app and switch?","Switch"))return false;
+    if(migrating) {
+        if(!singleAppLegacyFullBackup(original.flashSize))return universalError("Migration backup failed");
+    } else {
+        if(!launcherNvsPrepareForRawApplicationWrite())return universalError("Application NVS still open");
+        if(!backupAllPartitionsForApp(outgoingId))return universalError("Backup failed - flash unchanged");
+    }
+    if(!backupCatalogReadable())return universalError("Backup catalog unreadable");
+    BackupInstallInfo incoming=loadInstalledFromConfig(id);
+    const bool restore=!incoming.appNum.isEmpty() &&
+        std::any_of(incoming.partitions.begin(),incoming.partitions.end(),[](const BackupPartitionInfo&p){return !p.lastBackupPath.isEmpty();});
+    // Restore all matching data or none; never silently restore a partial set.
+    if(restore) {
+        if(incoming.partitions.size()!=data.size())return universalError("Backup partition count mismatch");
+        for(const auto &d:data) {
+            auto it=std::find_if(incoming.partitions.begin(),incoming.partitions.end(),[&](const BackupPartitionInfo&p){return p.label==d.label;});
+            if(it==incoming.partitions.end() || it->type!=universalDataType(d.subtype) ||
+               it->size!=d.entry.size || it->sha256.length()!=64 ||
+               singleAppFileHash(it->lastBackupPath)!=it->sha256)
+                return universalError("Backup verification failed");
+        }
+    } else {
+        for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)
+            return universalError("Required data image missing");
+    }
+    if(singleAppFileHash(file)!=id)return universalError("Firmware changed during backup");
+    // No target writes until every backup/payload check has passed.
+    pauseSdInstallInput();
+    auto fail=[&](const String &why){resumeSdInstallInput();return universalError(why);};
+    if(!launcherPartitionClearOtaBoot(original,&error))return fail(error);
+    prog_handler=0;
+    if(!universalCopy(file,appOffset,appSize,app))return fail("App write/readback failed; recovery required");
+    esp_partition_pos_t pos={app.offset,app.size};
+    esp_image_metadata_t image={};
+    if(esp_image_verify(ESP_IMAGE_VERIFY,&pos,&image)!=ESP_OK)return fail("ESP image validation failed");
+    BackupInstallInfo record;
+    record.appNum=id;record.sdFilepath=path;record.appName=installedAppNameFromPath(path);
+    for(const auto &d:data) {
+        prog_handler=1;
+        BackupPartitionInfo b;
+        b.label=d.label;b.type=universalDataType(d.subtype);b.size=d.entry.size;
+        if(restore) {
+            for(const auto &p:incoming.partitions)if(p.label==d.label)b=p;
+            File saved=SDM.open(b.lastBackupPath,FILE_READ);
+            bool ok=saved && saved.size()==d.entry.size && universalCopy(saved,0,d.entry.size,d.entry);
+            if(saved)saved.close();
+            if(!ok)return fail("Restore failed; recovery required");
+        } else if(!universalCopy(file,d.sourceOffset,d.copySize,d.entry))return fail("Data write failed; recovery required");
+        record.partitions.push_back(b);
+    }
+    if(!saveInstalledToConfig(record))return fail("Cannot persist new backup catalog");
+    // Metadata goes to the original Launcher NVS range, retained in both tables.
+    LauncherAppMetadata meta;
+    meta.name=record.appName;meta.label="runapp";meta.appNum=id;
+    for(const auto &d:data) {
+        if(d.subtype==0x81)meta.fatLabels.push_back(d.label);
+        else if(d.subtype==0x82 || d.subtype==0x83)meta.spiffsLabel=d.label;
+    }
+    if(!launcherPruneAppRegistry(target) || !launcherSaveAppMetadata(meta))return fail("Cannot register installed app");
+    if(!launcherPartitionWriteGeneratedTable(target,&error))return fail(error);
+    if(!launcherPartitionSetOtaBoot(target,app.subtype,&error))return fail(error);
+    resumeSdInstallInput();
+    return true;
+#endif
+}
+
+void updateFromSD(const String &path) {
+    File file=SDM.open(path,FILE_READ);
+    if(!file){universalError("Cannot open firmware");return;}
+    uint32_t appOffset=0,appSize=0,appAllocation=0;
+    std::vector<LauncherInstallDataPartition> data;
+    uint8_t header[32]={};
+    bool factory=readSdBytes(file,0x8000,header,sizeof(header)) && header[0]==0xaa && header[1]==0x50;
+    if(factory) {
+        bool terminated=false,secondary=false;
+        std::vector<LauncherPartitionEntry> sourceParts;
+        for(uint32_t i=0;i<0xc00;i+=32) {
+            if(!readSdBytes(file,0x8000+i,header,32)){universalError("Truncated table");return;}
+            if(header[0]==0xeb && header[1]==0xeb) {
+                std::unique_ptr<uint8_t[]> bytes(new(std::nothrow) uint8_t[i]);
+                uint8_t digest[16];
+                if(!i || !bytes || !readSdBytes(file,0x8000,bytes.get(),i) ||
+                   mbedtls_md5(bytes.get(),i,digest)!=0 || memcmp(digest,header+16,16)) {
+                    universalError("Package table MD5 mismatch");return;
+                }
+                terminated=true;break;
+            }
+            if(header[0]==0xff && header[1]==0xff){universalError("Package table MD5 missing");return;}
+            if(header[0]!=0xaa || header[1]!=0x50){universalError("Invalid package table");return;}
+            LauncherPartitionEntry p;
+            p.type=header[2];p.subtype=header[3];p.offset=readLe32(header+4);p.size=readLe32(header+8);p.flags=readLe32(header+28);
+            memcpy(p.label,header+12,16);
+            if(p.flags || !p.size || p.offset<0x9000 || p.offset>0x800000 || p.size>0x800000-p.offset ||
+               p.offset%4096 || p.size%4096 || (p.type==0 && p.offset%65536) || !p.label[0]) {
+                universalError("Unsupported package partition");return;
+            }
+            for(const auto &old:sourceParts)if(!strcmp(old.label,p.label)||
+                (old.offset<p.offset+p.size && p.offset<old.offset+old.size)){universalError("Overlapping or duplicate package partitions");return;}
+            sourceParts.push_back(p);
+            if(p.type==0) {
+                if(p.subtype==0 || p.subtype==0x10) {
+                    if(appAllocation){universalError("Multiple primary apps");return;}
+                    appOffset=p.offset;appAllocation=p.size;
+                } else if(p.subtype>=0x11 && p.subtype<=0x1f)secondary=true;
+                else {universalError("Unsupported app slot");return;}
+            } else if(p.type==1) {
+                if(p.subtype==0 || p.subtype==3)continue; // selector and coredump remain Launcher-owned
+                if(!universalDataType(p.subtype)){universalError("Unsupported data partition type");return;}
+                LauncherInstallDataPartition d;
+                d.subtype=p.subtype;d.label=p.label;d.sourceOffset=p.offset;d.partitionSize=p.size;
+                if(p.subtype==2) {
+                    if(d.label!="nvs"){universalError("Unsupported NVS label");return;}
+                    d.copySize=0; // never import factory NVS; create fresh or restore own exact backup
+                } else if(p.offset<=file.size() && p.size<=file.size()-p.offset)d.copySize=p.size;
+                data.push_back(d);
+            } else {universalError("Unsupported partition type");return;}
+        }
+        if(!terminated || !appAllocation || !measureSdEspImage(file,appOffset,appSize) || appSize>appAllocation){
+            universalError("Invalid primary app image");return;
+        }
+        if(secondary && !universalConfirm("Native OTA slots omitted","Primary only"))return;
+    } else {
+        if(!measureSdEspImage(file,0,appSize) || appSize!=file.size()) {universalError("Invalid raw app image");return;}
+        if(!universalConfirm("Raw app only: no extra data","Continue"))return;
+        appAllocation=launcherAlignUp(appSize,4096);
+    }
+    if(std::none_of(data.begin(),data.end(),[](const LauncherInstallDataPartition &p){return p.subtype==2;})) {
+        LauncherInstallDataPartition nvs;
+        nvs.subtype=2;nvs.label="nvs";nvs.partitionSize=0x5000;
+        data.push_back(nvs);
+    }
+    // Inform first validation users of missing filesystem payload; dry run still
+    // computes layout, but enabling writes refuses a fresh incomplete package.
+    for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)
+        launcherConsolePrintf("Required filesystem payload missing: %s\n",d.label.c_str());
+    if(universalInstall(file,path,appOffset,appSize,appAllocation,data)) {
+        file.close();displayMsg("Complete");releaseHeapObjectsAndReboot();
+    }
+}
+#else
 static bool installFromSdDynamic(
     File &file, const String &path, uint32_t appSize, uint32_t appOffset,
     std::vector<LauncherInstallDataPartition> &dataPartitions
@@ -663,14 +946,16 @@ static bool installFromSdDynamic(
     }
     const LauncherPartitionTable singleAppBase = table;
     auto plannedData = dataPartitions;
-    bool layoutOk = launcherPartitionCreateOtaApp(table, appSize, appLabel.c_str(), &appEntry, &error) &&
+    bool layoutOk = launcherPartitionCreateOtaApp(
+                        table, appSize, appLabel.c_str(), &appEntry, &error) &&
                     launcherPrepareInstallDataPartitions(table, plannedData, error) &&
                     launcherPartitionValidate(table, &error);
     if (!layoutOk) {
         table = singleAppBase;
         plannedData = dataPartitions;
         layoutOk = launcherPrepareInstallDataPartitions(table, plannedData, error) &&
-                   launcherPartitionCreateOtaApp(table, appSize, appLabel.c_str(), &appEntry, &error) &&
+                   launcherPartitionCreateOtaApp(
+                       table, appSize, appLabel.c_str(), &appEntry, &error) &&
                    launcherPartitionValidate(table, &error);
     }
     if (!layoutOk) {
@@ -681,8 +966,8 @@ static bool installFromSdDynamic(
     for (const auto &entry : originalTable.entries) {
         if (launcherPartitionIsReplaceableApp(entry)) continue;
         const auto *kept = launcherPartitionFindByLabel(table, entry.label);
-        if (!kept || kept->offset != entry.offset || kept->size != entry.size || kept->type != entry.type ||
-            kept->subtype != entry.subtype) {
+        if (!kept || kept->offset != entry.offset || kept->size != entry.size ||
+            kept->type != entry.type || kept->subtype != entry.subtype) {
             displayError("Existing partition must be preserved");
             return false;
         }
@@ -996,6 +1281,8 @@ void updateFromSD(const String &path) {
 Exit:
     displayError("Update Error.");
 }
+
+#endif
 
 /***************************************************************************************
 ** Function name: performDATAUpdate

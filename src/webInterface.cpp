@@ -1,4 +1,5 @@
 #include "webInterface.h"
+#include "universal_nvs.h"
 #include "app_registry.h"
 #include "backup_manager.h"
 #include "ble_bonds.h"
@@ -1444,7 +1445,7 @@ esp_err_t nvsHandler(httpd_req_t *req) {
         JsonDocument doc;
 
         nvs_iterator_t it = nullptr;
-        esp_err_t res = nvs_entry_find("nvs", nullptr, NVS_TYPE_ANY, &it);
+        esp_err_t res = nvs_entry_find(launcherNvsPartitionName(), nullptr, NVS_TYPE_ANY, &it);
 
         lnvs::Handle handle;
         char curNs[16] = "";

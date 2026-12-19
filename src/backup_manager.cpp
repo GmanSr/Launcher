@@ -1,4 +1,5 @@
 #include "backup_manager.h"
+#include "universal_backup.h"
 #include "display.h"
 #include "idf/launcher_platform.h"
 #include "littlefs_patch.h"
@@ -45,19 +46,40 @@ String generateAppNum(const String &sdFilepath) {
 static bool readBackupDoc(JsonDocument &doc) {
     if (!setupSdCard()) return false;
     File f = SDM.open(BACKUP_DATA_PATH, FILE_READ);
-    if (!f) return true; // file not yet created — doc stays empty/null, that's OK
+    if (!f && SDM.exists("/bkp/backupData.prev")) f=SDM.open("/bkp/backupData.prev",FILE_READ);
+    if (!f) return !SDM.exists(BACKUP_DATA_PATH);
     DeserializationError err = deserializeJson(doc, f);
     f.close();
-    return err == DeserializationError::Ok || err == DeserializationError::EmptyInput;
+    return err == DeserializationError::Ok;
 }
+
+bool backupCatalogReadable() { JsonDocument doc; return readBackupDoc(doc); }
 
 static bool writeBackupDoc(const JsonDocument &doc) {
     if (!setupSdCard()) return false;
     SDM.mkdir("/bkp");
-    File f = SDM.open(BACKUP_DATA_PATH, FILE_WRITE);
-    if (!f) return false;
-    serializeJson(doc, f);
-    f.close();
+    const char *tmp="/bkp/backupData.tmp";
+    const char *previous="/bkp/backupData.prev";
+    SDM.remove(tmp);
+    File f=SDM.open(tmp,FILE_WRITE);
+    if(!f)return false;
+    const size_t expected=measureJson(doc);
+    bool ok=serializeJson(doc,f)==expected;
+    f.flush();f.close();
+    f=SDM.open(tmp,FILE_READ);
+    JsonDocument check;
+    ok=ok && f && f.size()==expected && deserializeJson(check,f)==DeserializationError::Ok;
+    if(f)f.close();
+    if(!ok){SDM.remove(tmp);return false;}
+    // Never discard the last readable catalog until a replacement has been verified.
+    if(SDM.exists(BACKUP_DATA_PATH)) {
+        SDM.remove(previous);
+        if(!SDM.rename(BACKUP_DATA_PATH,previous))return false;
+    }
+    if(!SDM.rename(tmp,BACKUP_DATA_PATH)) {
+        if(SDM.exists(previous))SDM.rename(previous,BACKUP_DATA_PATH);
+        return false;
+    }
     return true;
 }
 
@@ -102,16 +124,21 @@ bool saveInstalledToConfig(const BackupInstallInfo &info) {
             if (dataEntry["label"].as<String>() == part.label) {
                 dataEntry["type"] = part.type;
                 dataEntry["filepath"] = part.lastBackupPath;
+                dataEntry["sha256"] = part.sha256;
+                dataEntry["size"] = part.size;
                 found = true;
                 break;
             }
         }
         if (!found) {
             JsonObject dataEntry = dataArr.add<JsonObject>();
-            if (!dataEntry.isNull()) {
+            if (dataEntry.isNull()) return false;
+            {
                 dataEntry["type"] = part.type;
                 dataEntry["label"] = part.label;
                 dataEntry["filepath"] = part.lastBackupPath;
+                dataEntry["sha256"] = part.sha256;
+                dataEntry["size"] = part.size;
             }
         }
     }
@@ -130,7 +157,7 @@ bool updateInstalledAppName(const String &appNum, const String &newName) {
     return writeBackupDoc(doc);
 }
 
-bool updateInstalledBackupPath(const String &appNum, const String &label, const String &backupPath) {
+bool updateInstalledBackupPath(const String &appNum, const String &label, const String &backupPath, const String &sha256, uint32_t size) {
     JsonDocument doc;
     if (!readBackupDoc(doc)) return false;
 
@@ -143,6 +170,8 @@ bool updateInstalledBackupPath(const String &appNum, const String &label, const 
     for (JsonObject dataEntry : dataArr) {
         if (dataEntry["label"].as<String>() == label) {
             dataEntry["filepath"] = backupPath;
+            dataEntry["sha256"] = sha256;
+            dataEntry["size"] = size;
             return writeBackupDoc(doc);
         }
     }
@@ -185,6 +214,8 @@ BackupInstallInfo loadInstalledFromConfig(const String &appNum) {
             part.type = dataEntry["type"].as<String>();
             part.label = dataEntry["label"].as<String>();
             part.lastBackupPath = dataEntry["filepath"].as<String>();
+            part.sha256 = dataEntry["sha256"] | "";
+            part.size = dataEntry["size"] | 0u;
             result.partitions.push_back(part);
         }
     }
@@ -333,42 +364,21 @@ String backupPartition(const String &appNum, const char *partitionLabel, const c
     uint32_t regionSize = 0;
     if (!resolveDataRegion(partitionLabel, flashOffset, regionSize)) return backupFail(partitionLabel);
 
-    File outFile = SDM.open(outPath, FILE_WRITE);
-    if (!outFile) return backupFail(partitionLabel);
-
-    HeapBuffer buf = makeInternalBuffer(kBackupBufferSize);
-    if (!buf) {
-        outFile.close();
-        SDM.remove(outPath);
-        displayError("Backup failed: no RAM");
-        return "";
-    }
-    size_t written = 0;
-    size_t total = regionSize;
-
-    prog_handler = 1;
-    progressHandler(0, total);
+    String hash;
     displayRedStripe((String("Backing up ") + partitionLabel).c_str());
-
-    while (written < total) {
-        size_t chunk = min(kBackupBufferSize, total - written);
-        esp_err_t err = esp_flash_read(nullptr, buf.get(), flashOffset + written, chunk);
-        if (err != ESP_OK) {
-            outFile.close();
-            SDM.remove(outPath);
-            return backupFail(partitionLabel);
-        }
-        if (outFile.write(buf.get(), chunk) != chunk) {
-            outFile.close();
-            SDM.remove(outPath);
-            return backupFail(partitionLabel);
-        }
-        written += chunk;
-        progressHandler(written, total);
+    prog_handler=1;
+    if (!singleAppVerifiedSnapshot(outPath, flashOffset, regionSize, hash)) return backupFail(partitionLabel);
+    if (!updateInstalledBackupPath(appNum, String(partitionLabel), outPath, hash, regionSize)) {
+        return backupFail(partitionLabel);
     }
-    outFile.close();
-
-    updateInstalledBackupPath(appNum, String(partitionLabel), outPath);
+    // Verify catalog entry survived SD close/write before reclaiming anything.
+    auto check = loadInstalledFromConfig(appNum);
+    bool recorded=false;
+    for(const auto& item:check.partitions) {
+        if(item.label==partitionLabel && item.lastBackupPath==outPath &&
+           item.sha256==hash && item.size==regionSize) recorded=true;
+    }
+    if(!recorded) return backupFail(partitionLabel);
     displayMsg("Backup saved");
     RAM_LOG("backupPartition-end");
     return outPath;
@@ -428,8 +438,8 @@ bool restorePartitionFromBackup(const char *partitionLabel, const char *backupFi
         return true;
     }
 
-    const bool truncated = fileSize > part->size;
-    if (truncated) fileSize = part->size;
+    const bool truncated = false;
+    if (fileSize != part->size) { inFile.close(); return restoreFail(partitionLabel); }
 
     esp_err_t err = esp_partition_erase_range(part, 0, part->size);
     if (err != ESP_OK) {
@@ -492,8 +502,8 @@ bool restorePartitionFromBackupDirect(
         return restoreFail(partitionLabel);
     }
 
-    const bool truncated = fileSize > flashSize;
-    if (truncated) fileSize = flashSize;
+    const bool truncated = false;
+    if (fileSize != flashSize) { inFile.close(); return restoreFail(partitionLabel); }
 
     HeapBuffer buf = makeInternalBuffer(kBackupBufferSize);
     if (!buf) {

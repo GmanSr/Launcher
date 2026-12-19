@@ -287,6 +287,7 @@ void setup() {
 
     // Command interface over the Serial Monitor (nav/reboot/partitions/flash), always
     // on so a host script can steer the Launcher before it auto-boots a queued OTA app.
+#ifndef ARDUINO_M5STACK_CARDPUTER
     static TaskHandle_t serialConsoleHandle;
     xTaskCreate(
         taskSerialConsole, // Task function
@@ -296,6 +297,7 @@ void setup() {
         1,                 // Task priority, below InputHandler/loopTask
         &serialConsoleHandle
     );
+#endif
 
     // Start Bootscreen timer
     int i = launcherMillis();
@@ -438,7 +440,9 @@ void loop() {
 #ifndef DISABLE_OTA
         {"OTA", "Online Installer", [=]() { ota_function(); }},
 #endif
+#ifndef ARDUINO_M5STACK_CARDPUTER
         {"WUI", tiny ? "Start WebUI" : "Start Web User Interface", [=]() { loopOptionsWebUi(); }},
+#endif
 #if defined(SOC_USB_OTG_SUPPORTED)
         {"USB",
          tiny ? "SD->USB" : "SD->USB Interface",
@@ -452,7 +456,9 @@ void loop() {
              }
          }, sdcardMounted},
 #endif
+#ifndef ARDUINO_M5STACK_CARDPUTER
         {tiny ? "PM" : "PMan", "Partition Manager.", [=]() { partList(); }},
+#endif
         {"CFG", tiny ? "Change Settings." : "Change Launcher Settings.", [=]() { settings_menu(); }}
     };
     if (first_loop) RAM_LOG("first-mainMenu-built");
