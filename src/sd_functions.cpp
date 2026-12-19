@@ -3,6 +3,7 @@
 #include "universal_backup.h"
 #include "universal_nvs.h"
 #include "universal_sidecar.h"
+#include "universal_ui.h"
 #include "powerSave.h"
 #include <mbedtls/sha256.h>
 #include <esp_ota_ops.h>
@@ -657,80 +658,21 @@ static const char *universalDataType(uint8_t subtype) {
         default: return nullptr;
     }
 }
-// Cardputer landscape panel: 2x body, 3x heading. Wait for an explicit key.
-static bool universalNotice(const char *title, const String &message, uint16_t color, bool confirmation=false) {
-    wakeUpScreen();
-    tft->fillScreen(BLACK);
-    tft->setTextColor(color, BLACK);
-    tft->setTextSize(3);
-    tft->drawCentreString(title, tftWidth / 2, 8, 1);
-    tft->drawLine(8, 37, tftWidth - 8, 37, color);
-    tft->setTextColor(WHITE, BLACK);
-    auto wrap = [&](unsigned cols) {
-        std::vector<String> lines;
-        unsigned pos = 0;
-        while (pos < message.length()) {
-            unsigned end = std::min<unsigned>(pos + cols, message.length());
-            for (unsigned i = pos; i < end; ++i) {
-                if (message[i] == '\n') { end = i; break; }
-            }
-            if (end < message.length() && message[end] != ' ' && message[end] != '\n') {
-                unsigned split = end;
-                while (split > pos && message[split] != ' ') --split;
-                if (split > pos) end = split;
-            }
-            lines.push_back(message.substring(pos, end));
-            pos = end;
-            while (pos < message.length() && (message[pos] == ' ' || message[pos] == '\n')) ++pos;
-        }
-        return lines;
-    };
-    int scale = 2;
-    int advance = 20;
-    auto lines = wrap((tftWidth - 12) / (scale * LW));
-    if (lines.size() > 3) {
-        scale = 1;
-        advance = 12;
-        lines = wrap((tftWidth - 12) / LW);
-    }
-    tft->setTextSize(scale);
-    int y = 45;
-    for (const auto &line : lines) {
-        if (y + scale * LH > tftHeight - 24) break;
-        tft->drawCentreString(line, tftWidth / 2, y, 1);
-        y += advance;
-    }
-    tft->setTextSize(2);
-    tft->drawCentreString(confirmation?"ENTER yes / ESC no":"ENTER to continue", tftWidth / 2, tftHeight - 19, 1);
-    tft->display(false);
-    launcherDelayMs(250);
-    resetGlobals();
-    bool accepted=false;
-    while (true) {
-        if(check(EscPress)) break;
-        if(check(SelPress)) { accepted=true;break; }
-        wakeUpScreen();
-        launcherDelayMs(15);
-    }
-    resetGlobals();
-    tft->setTextSize(_fp);
-    tft->setTextColor(FGCOLOR, BGCOLOR);
-    return accepted;
-}
-
 static bool universalConfirm(const String &message, const char *yes) {
-    return universalNotice("CONFIRM", message+"\n"+yes, 0xffe0, true);
+    return singleAppNotice("CONFIRM", message+"\n"+yes, 0xffe0, true);
 }
 
 static bool universalError(const String &message) {
     launcherConsolePrintf("Universal installer: %s\n",message.c_str());
-    universalNotice("ERROR", message, 0xf800);
+    singleAppNotice("ERROR", message, 0xf800);
     return false;
 }
 static bool universalCopy(File &file,uint32_t source,uint32_t size,const LauncherPartitionEntry &target) {
     // Exact placement; no filesystem resizing, superblock edits or stale-cache fallback.
     if(size>target.size || (size && (!file.seek(source) || source>file.size() || size>file.size()-source))) return false;
+    singleAppStatus("ERASING", String(target.label)+"\nPlease wait", 0xffe0);
     if(esp_flash_erase_region(nullptr,target.offset,target.size)!=ESP_OK) return false;
+    singleAppStage("INSTALL", target.type==0?"Writing application":String("Writing ")+target.label);
     std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[4096]);
     if(!buf)return false;
     for(uint32_t i=0;i<target.size;) {
@@ -739,15 +681,16 @@ static bool universalCopy(File &file,uint32_t source,uint32_t size,const Launche
         memset(buf.get(),0xff,n);
         if(filled && (file.read(buf.get(),filled)!=filled ||
            esp_flash_write(nullptr,buf.get(),target.offset+i,n)!=ESP_OK)) return false;
-        i+=n;progressHandler(i,target.size);
+        i+=n;singleAppProgress(i,target.size);
     }
     if(size && !singleAppCompareFlash(file,source,target.offset,size))return false;
+    singleAppStage("VERIFY","Checking blank space");
     // Prove the erased tail is also blank, including a completely blank NVS/data partition.
     for(uint32_t i=size;i<target.size;) {
         const uint32_t n=std::min<uint32_t>(4096,target.size-i);
         if(esp_flash_read(nullptr,buf.get(),target.offset+i,n)!=ESP_OK)return false;
         for(uint32_t j=0;j<n;++j)if(buf[j]!=0xff)return false;
-        i+=n;
+        i+=n;singleAppProgress(i-size,target.size-size);
     }
     return true;
 }
@@ -859,9 +802,9 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
 #if !SINGLEAPP_ENABLE_WRITES
     bool incomplete=false;
     for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)incomplete=true;
-    if(incomplete) universalNotice("PLAN OK", "Data image missing\nFlash unchanged", 0xffe0);
-    else if(!sidecarPath.isEmpty()) universalNotice("PLAN OK", "LittleFS found\nFlash unchanged", 0x07e0);
-    else universalNotice("PLAN OK", "Flash unchanged", 0x07e0);
+    if(incomplete) singleAppNotice("PLAN OK", "Data image missing\nFlash unchanged", 0xffe0);
+    else if(!sidecarPath.isEmpty()) singleAppNotice("PLAN OK", "LittleFS found\nFlash unchanged", 0x07e0);
+    else singleAppNotice("PLAN OK", "Flash unchanged", 0x07e0);
     return false; // do not reboot or report installation complete
 #else
     if(migrating && !universalConfirm("First install\nFresh app settings","Backup & install"))return false;
@@ -922,6 +865,7 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
         } else if(!universalCopy(file,d.sourceOffset,d.copySize,d.entry))return fail("Data write failed; recovery required");
         record.partitions.push_back(b);
     }
+    singleAppStatus("SAVING","App settings index",0xffe0);
     if(!saveInstalledToConfig(record))return fail("Cannot persist new backup catalog");
     // Metadata goes to the original Launcher NVS range, retained in both tables.
     LauncherAppMetadata meta;
@@ -931,7 +875,9 @@ static bool universalInstall(File &file,const String &path,uint32_t appOffset,ui
         else if(d.subtype==0x82 || d.subtype==0x83)meta.spiffsLabel=d.label;
     }
     if(!launcherPruneAppRegistry(target) || !launcherSaveAppMetadata(meta))return fail("Cannot register installed app");
+    singleAppStatus("SAVING","Partition table\nPlease wait",0xffe0);
     if(!launcherPartitionWriteGeneratedTable(target,&error))return fail(error);
+    singleAppStatus("STARTING","Setting boot app",0xffe0);
     if(!launcherPartitionSetOtaBoot(target,app.subtype,&error))return fail(error);
     resumeSdInstallInput();
     return true;
@@ -1034,7 +980,7 @@ void updateFromSD(const String &path) {
     for(const auto &d:data)if(d.subtype!=2 && d.copySize!=d.partitionSize)
         launcherConsolePrintf("Required filesystem payload missing: %s\n",d.label.c_str());
     if(universalInstall(file,path,appOffset,appSize,appAllocation,data,sidecarPath,sidecarLabel)) {
-        file.close();universalNotice("INSTALLED", "Install verified\nReady to start app", 0x07e0);releaseHeapObjectsAndReboot();
+        file.close();singleAppNotice("INSTALLED", "Install verified\nReady to start app", 0x07e0);releaseHeapObjectsAndReboot();
     }
 }
 #else

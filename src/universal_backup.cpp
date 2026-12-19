@@ -1,4 +1,5 @@
 #include "universal_backup.h"
+#include "universal_ui.h"
 #include "sd_functions.h"
 #include "display.h"
 #include <esp_flash.h>
@@ -23,10 +24,16 @@ String singleAppFileHash(File &file) {
     mbedtls_sha256_init(&ctx);
     bool ok=mbedtls_sha256_starts(&ctx,0)==0;
     size_t remaining=file.size();
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    singleAppStage("VERIFY","Checking file");
+#endif
     while(ok && remaining) {
         const size_t n=std::min(remaining,kChunk);
         ok=file.read(buf.get(),n)==n && mbedtls_sha256_update(&ctx,buf.get(),n)==0;
         remaining-=n;
+#ifdef ARDUINO_M5STACK_CARDPUTER
+        singleAppProgress(file.size()-remaining,file.size());
+#endif
     }
     unsigned char digest[32]={};
     if(ok) ok=mbedtls_sha256_finish(&ctx,digest)==0;
@@ -45,12 +52,18 @@ bool singleAppCompareFlash(File &file,uint32_t sourceOffset,uint32_t flashOffset
     if(!file || sourceOffset>file.size() || size>file.size()-sourceOffset || !file.seek(sourceOffset)) return false;
     std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[kChunk*2]);
     if(!buf) return false;
+    #ifdef ARDUINO_M5STACK_CARDPUTER
+    singleAppStage("VERIFY","Checking flash");
+#endif
     for(uint32_t i=0;i<size;) {
         size_t n=std::min<uint32_t>(kChunk,size-i);
         if(file.read(buf.get(),n)!=n ||
            esp_flash_read(nullptr,buf.get()+kChunk,flashOffset+i,n)!=ESP_OK ||
            memcmp(buf.get(),buf.get()+kChunk,n)!=0) return false;
         i+=n;
+#ifdef ARDUINO_M5STACK_CARDPUTER
+        singleAppProgress(i,size);
+#endif
     }
     return true;
 }
@@ -62,10 +75,18 @@ bool singleAppVerifiedSnapshot(const String &path,uint32_t offset,uint32_t size,
     if(!out)return false;
     std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[kChunk]);
     bool ok=bool(buf);
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    singleAppStage("BACKUP",offset==0?"Saving full flash":"Saving app settings");
+#endif
     for(uint32_t i=0;ok && i<size;) {
         const size_t n=std::min<uint32_t>(kChunk,size-i);
         ok=esp_flash_read(nullptr,buf.get(),offset+i,n)==ESP_OK && out.write(buf.get(),n)==n;
-        i+=n; progressHandler(i,size);
+        i+=n;
+#ifdef ARDUINO_M5STACK_CARDPUTER
+        singleAppProgress(i,size);
+#else
+        progressHandler(i,size);
+#endif
     }
     out.flush();
     out.close();
@@ -87,7 +108,9 @@ bool singleAppLegacyFullBackup(uint32_t size) {
         String path=String("/bkp/migration-")+String(i)+".bin";
         if(SDM.exists(path))continue;
         String hash;
+#ifndef ARDUINO_M5STACK_CARDPUTER
         displayRedStripe("Verifying full flash backup");
+#endif
         if(!singleAppVerifiedSnapshot(path,0,size,hash))return false;
         // File is already verified byte-for-byte; hash is useful for offline recovery.
         File side=SDM.open(path+".sha256",FILE_WRITE);

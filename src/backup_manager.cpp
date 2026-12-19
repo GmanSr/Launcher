@@ -1,5 +1,6 @@
 #include "backup_manager.h"
 #include "universal_backup.h"
+#include "universal_ui.h"
 #include "display.h"
 #include "idf/launcher_platform.h"
 #include "littlefs_patch.h"
@@ -336,7 +337,11 @@ static bool resolveDataRegion(const char *label, uint32_t &flashOffset, uint32_t
 }
 
 static String backupFail(const char *label) {
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    singleAppNotice("ERROR", "Backup failed: "+String(label),0xf800);
+#else
     displayError("Backup failed: " + String(label));
+#endif
     return "";
 }
 
@@ -365,7 +370,9 @@ String backupPartition(const String &appNum, const char *partitionLabel, const c
     if (!resolveDataRegion(partitionLabel, flashOffset, regionSize)) return backupFail(partitionLabel);
 
     String hash;
+#ifndef ARDUINO_M5STACK_CARDPUTER
     displayRedStripe((String("Backing up ") + partitionLabel).c_str());
+#endif
     prog_handler=1;
     if (!singleAppVerifiedSnapshot(outPath, flashOffset, regionSize, hash)) return backupFail(partitionLabel);
     if (!updateInstalledBackupPath(appNum, String(partitionLabel), outPath, hash, regionSize)) {
@@ -379,7 +386,11 @@ String backupPartition(const String &appNum, const char *partitionLabel, const c
            item.sha256==hash && item.size==regionSize) recorded=true;
     }
     if(!recorded) return backupFail(partitionLabel);
+#ifdef ARDUINO_M5STACK_CARDPUTER
+    singleAppStatus("BACKUP OK","Settings saved",0x07e0);
+#else
     displayMsg("Backup saved");
+#endif
     RAM_LOG("backupPartition-end");
     return outPath;
 }
